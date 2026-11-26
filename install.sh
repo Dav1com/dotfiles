@@ -139,6 +139,11 @@ configure_claude() {
 		cp "$DOTFILES_DIR/claude/hooks/notify.sh" "$dir/hooks/notify.sh"
 	fi
 
+	# Linked so edits in the repo reach every container; a CLAUDE.md of my own is kept
+	if [ ! -e "$dir/CLAUDE.md" ] || [ -L "$dir/CLAUDE.md" ]; then
+		ln -sfn "$DOTFILES_DIR/claude/CLAUDE.md" "$dir/CLAUDE.md"
+	fi
+
 	[ -s "$settings" ] || echo '{}' >"$settings"
 	local merged
 	# Desktop notifications go through the host's filtered D-Bus proxy; empty

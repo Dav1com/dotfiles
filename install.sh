@@ -7,6 +7,8 @@
 set -euo pipefail
 
 DOTFILES_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Config files installed into devcontainers live under Devcontainers/.
+CONFIG_DIR="$DOTFILES_DIR/Devcontainers"
 LOCAL_BIN="$HOME/.local/bin"
 HELIX_DIR="$HOME/.local/lib/helix"
 
@@ -103,7 +105,7 @@ install_helix() {
 # --- Config files -------------------------------------------------------------
 # Symlink a repo file into $HOME, backing up any real file already there.
 link_file() {
-	local source="$DOTFILES_DIR/$1" target="$2"
+	local source="$CONFIG_DIR/$1" target="$2"
 	mkdir -p "$(dirname "$target")"
 	if [ -e "$target" ] && [ ! -L "$target" ]; then
 		mv "$target" "$target.bak"
@@ -136,12 +138,12 @@ configure_claude() {
 	mkdir -p "$dir/hooks"
 
 	if [ ! -e "$dir/hooks/notify.sh" ]; then
-		cp "$DOTFILES_DIR/claude/hooks/notify.sh" "$dir/hooks/notify.sh"
+		cp "$CONFIG_DIR/claude/hooks/notify.sh" "$dir/hooks/notify.sh"
 	fi
 
 	# Linked so edits in the repo reach every container; a CLAUDE.md of my own is kept
 	if [ ! -e "$dir/CLAUDE.md" ] || [ -L "$dir/CLAUDE.md" ]; then
-		ln -sfn "$DOTFILES_DIR/claude/CLAUDE.md" "$dir/CLAUDE.md"
+		ln -sfn "$CONFIG_DIR/claude/CLAUDE.md" "$dir/CLAUDE.md"
 	fi
 
 	[ -s "$settings" ] || echo '{}' >"$settings"
@@ -166,7 +168,8 @@ configure_claude() {
 # Append to the image's existing rc files rather than replacing them, so any
 # setup the devcontainer image ships with is kept.
 # env.sh must come before start-fish.sh, which execs fish. Any earlier hook is
-# removed first, so reruns keep that order and don't duplicate lines.
+# removed first (including ones pointing at the old pre-Devcontainers/ path),
+# so reruns keep that order and don't duplicate lines.
 hook_into_rc_files() {
 	local marker="# dotfiles: terminal env, then switch to fish"
 	local rc rest
@@ -175,12 +178,12 @@ hook_into_rc_files() {
 			continue
 		fi
 		if [ -f "$rc" ]; then
-			rest="$(grep -vF -e "$marker" -e "$DOTFILES_DIR/shell/" "$rc" || true)"
+			rest="$(grep -vF -e "$marker" -e "$CONFIG_DIR/shell/" -e "$DOTFILES_DIR/shell/" "$rc" || true)"
 			printf '%s\n' "$rest" >"$rc"
 		fi
 		log "Hooking env and fish into $rc"
 		printf '\n%s\n. "%s/shell/env.sh"\n. "%s/shell/start-fish.sh"\n' \
-			"$marker" "$DOTFILES_DIR" "$DOTFILES_DIR" >>"$rc"
+			"$marker" "$CONFIG_DIR" "$CONFIG_DIR" >>"$rc"
 	done
 }
 

@@ -162,7 +162,8 @@ configure_claude() {
 	# remoteControlAtStartup makes every session remote controllable (it's only
 	# honored in user settings, not project/local ones). The suspend blocker is
 	# held from prompt submit until Claude stops, the session ends, or the prompt
-	# sits idle (which also covers turns interrupted with Esc, where Stop doesn't run).
+	# sits idle; turns interrupted with Esc run no hook, so the hook itself watches
+	# the transcript for the interrupt.
 	if ! merged="$(jq --arg notify "$notify_cmd" --arg blocker "$blocker_cmd" '
 		# Add a command hook to an event unless that exact command is already there
 		def add_hook($event; $matcher; $cmd):

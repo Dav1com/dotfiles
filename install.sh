@@ -25,26 +25,28 @@ fi
 
 # --- System packages ----------------------------------------------------------
 # fish, plus what Helix needs to fetch (git) and build (C/C++ compiler) grammars,
-# and gdbus + jq for the Claude notification hook.
+# gdbus + jq for the Claude notification hook, and python3 + PyGObject for
+# suspend-blocker (keeps the host awake while Claude works).
 install_packages() {
 	if command -v apt-get >/dev/null 2>&1; then
 		export DEBIAN_FRONTEND=noninteractive
 		$SUDO apt-get update
 		$SUDO apt-get install -y --no-install-recommends \
 			fish git curl ca-certificates xz-utils tar build-essential \
-			libglib2.0-bin jq
+			libglib2.0-bin jq python3 python3-gi
 	elif command -v dnf >/dev/null 2>&1; then
 		$SUDO dnf install -y fish git curl ca-certificates xz tar gcc gcc-c++ \
-			glib2 jq
+			glib2 jq python3 python3-gobject
 	elif command -v apk >/dev/null 2>&1; then
 		# musl: the upstream Helix tarball is glibc-only, so use Alpine's package.
 		# helix-tree-sitter-vendor provides the runtime queries Alpine splits out.
 		# libgcc/libstdc++/ripgrep are required by Claude Code's native build.
 		$SUDO apk add --no-cache fish git curl ca-certificates bash build-base \
-			libgcc libstdc++ ripgrep helix helix-tree-sitter-vendor glib jq
+			libgcc libstdc++ ripgrep helix helix-tree-sitter-vendor glib jq \
+			python3 py3-gobject3
 	elif command -v pacman >/dev/null 2>&1; then
 		$SUDO pacman -Sy --noconfirm --needed fish git curl ca-certificates xz tar base-devel \
-			glib2 jq
+			glib2 jq python python-gobject
 	else
 		echo "Unsupported package manager" >&2
 		exit 1
@@ -120,6 +122,9 @@ link_configs() {
 	link_file fish/conf.d/local-bin.fish "$HOME/.config/fish/conf.d/local-bin.fish"
 	link_file fish/conf.d/dbus-notifications.fish "$HOME/.config/fish/conf.d/dbus-notifications.fish"
 	link_file fish/conf.d/env.fish "$HOME/.config/fish/conf.d/env.fish"
+	# The host's script doubles as the client; Claude's suspend-blocker hook runs it
+	mkdir -p "$LOCAL_BIN"
+	ln -sfn "$DOTFILES_DIR/Host/suspend-blocker" "$LOCAL_BIN/suspend-blocker"
 }
 
 # Set just the identity keys so the rest of any copied-in ~/.gitconfig is kept.
@@ -134,12 +139,16 @@ configure_git() {
 configure_claude() {
 	local dir="$HOME/.claude"
 	local settings="$dir/settings.json"
-	local hook_cmd='sh "$HOME/.claude/hooks/notify.sh"'
+	local notify_cmd='sh "$HOME/.claude/hooks/notify.sh"'
+	local blocker_cmd='sh "$HOME/.claude/hooks/suspend-blocker.sh"'
+	local hook
 	mkdir -p "$dir/hooks"
 
-	if [ ! -e "$dir/hooks/notify.sh" ]; then
-		cp "$CONFIG_DIR/claude/hooks/notify.sh" "$dir/hooks/notify.sh"
-	fi
+	for hook in notify.sh suspend-blocker.sh; do
+		if [ ! -e "$dir/hooks/$hook" ]; then
+			cp "$CONFIG_DIR/claude/hooks/$hook" "$dir/hooks/$hook"
+		fi
+	done
 
 	# Linked so edits in the repo reach every container; a CLAUDE.md of my own is kept
 	if [ ! -e "$dir/CLAUDE.md" ] || [ -L "$dir/CLAUDE.md" ]; then
@@ -151,13 +160,25 @@ configure_claude() {
 	# Desktop notifications go through the host's filtered D-Bus proxy; empty
 	# attribution strings stop Claude adding co-author trailers to commits/PRs;
 	# remoteControlAtStartup makes every session remote controllable (it's only
-	# honored in user settings, not project/local ones).
-	if ! merged="$(jq --arg cmd "$hook_cmd" '
+	# honored in user settings, not project/local ones). The suspend blocker is
+	# held from prompt submit until Claude stops, the session ends, or the prompt
+	# sits idle (which also covers turns interrupted with Esc, where Stop doesn't run).
+	if ! merged="$(jq --arg notify "$notify_cmd" --arg blocker "$blocker_cmd" '
+		# Add a command hook to an event unless that exact command is already there
+		def add_hook($event; $matcher; $cmd):
+			if any(.hooks[$event][]?.hooks[]?; .command == $cmd) then .
+			else .hooks[$event] += [
+				(if $matcher then {matcher: $matcher} else {} end)
+				+ {hooks: [{type: "command", command: $cmd}]}]
+			end;
 		.attribution = ((.attribution // {}) + {commit: "", pr: ""})
 		| .remoteControlAtStartup = true
-		| if any(.hooks.Notification[]?.hooks[]?; .command == $cmd) then .
-		  else .hooks.Notification += [{hooks: [{type: "command", command: $cmd}]}]
-		  end' "$settings")"; then
+		| add_hook("Notification"; null; $notify)
+		| add_hook("UserPromptSubmit"; null; $blocker + " acquire")
+		| add_hook("Stop"; null; $blocker + " release")
+		| add_hook("SessionEnd"; null; $blocker + " release")
+		| add_hook("Notification"; "idle_prompt"; $blocker + " release")
+		' "$settings")"; then
 		log "Warning: $settings isn't valid JSON, leaving it alone"
 		return
 	fi

@@ -1,0 +1,210 @@
+#!/bin/bash
+
+# Get the name of the current directory
+CURRENT_DIR=$(basename "$PWD")
+
+# 1. Check if we are actually in a folder ending with [FLAC] or [FLAC 24bits]
+if [[ "$CURRENT_DIR" == *\[FLAC\ 24bits\] ]]; then
+    IS_24BIT=1
+elif [[ "$CURRENT_DIR" == *\[FLAC\] ]]; then
+    IS_24BIT=0
+else
+    echo "Error: The current directory does not end with [FLAC] or [FLAC 24bits]."
+    exit 1
+fi
+
+# Check if there are actually any FLAC files to process
+if ! ls *.flac >/dev/null 2>&1; then
+    echo "Error: No .flac files found in this directory."
+    exit 1
+fi
+
+# Verify every FLAC matches the bit depth and sample rate implied by the folder name
+if [[ "$IS_24BIT" -eq 1 ]]; then
+    echo "Verifying all FLAC files are 24-bit with a sample rate between 44.1 and 96 kHz..."
+    MIN_RATE=44100
+    MAX_RATE=96000
+    EXPECTED_BPS=24
+else
+    echo "Verifying all FLAC files are 16-bit with a sample rate between 44.1 and 48 kHz..."
+    MIN_RATE=44100
+    MAX_RATE=48000
+    EXPECTED_BPS=16
+fi
+
+# Largest sample rate in [44100, 48000] Hz that evenly divides $1, or nothing if none exists
+find_downsample_rate() {
+    local rate=$1 factor candidate
+    for factor in 1 2 3 4; do
+        if (( rate % factor == 0 )); then
+            candidate=$((rate / factor))
+            if (( candidate >= 44100 && candidate <= 48000 )); then
+                echo "$candidate"
+                return 0
+            fi
+        fi
+    done
+    return 1
+}
+
+for f in *.flac; do
+    BPS=$(metaflac --show-bps "$f")
+    if [[ "$BPS" -ne "$EXPECTED_BPS" ]]; then
+        echo "Error: '$f' is not a ${EXPECTED_BPS}-bit FLAC file (found ${BPS}-bit)."
+        exit 1
+    fi
+
+    RATE=$(metaflac --show-sample-rate "$f")
+    if [[ "$RATE" -lt "$MIN_RATE" || "$RATE" -gt "$MAX_RATE" ]]; then
+        echo "Error: '$f' has a sample rate of ${RATE} Hz, outside the allowed ${MIN_RATE}-${MAX_RATE} Hz range."
+        exit 1
+    fi
+
+    # The downsampled [FLAC] output must land on an integer divisor of the source rate
+    if [[ "$IS_24BIT" -eq 1 ]] && ! find_downsample_rate "$RATE" >/dev/null; then
+        echo "Error: '$f' has a sample rate of ${RATE} Hz with no integer divisor in the 44100-48000 Hz range."
+        exit 1
+    fi
+
+    # Any embedded artwork must be JPEG (lame's --ti only accepts JPEG/PNG/GIF and we
+    # standardize on JPEG for the whole pipeline)
+    while IFS= read -r mime; do
+        if [[ "$mime" != "image/jpeg" ]]; then
+            echo "Error: '$f' has embedded artwork in '$mime' format; only JPEG artwork is supported."
+            exit 1
+        fi
+    done < <(metaflac --list --block-type=PICTURE "$f" | sed -n 's/^ *MIME type: //p')
+done
+
+# 2. Define and create the new directories
+REVIEW_TAG="!!REVIEW PENDING!! "
+if [[ "$IS_24BIT" -eq 1 ]]; then
+    DIR_V0="${REVIEW_TAG}${CURRENT_DIR/\[FLAC 24bits\]/\[MP3 V0\]}"
+    DIR_320="${REVIEW_TAG}${CURRENT_DIR/\[FLAC 24bits\]/\[MP3 320\]}"
+    DIR_16="${REVIEW_TAG}${CURRENT_DIR/\[FLAC 24bits\]/\[FLAC\]}"
+else
+    DIR_V0="${REVIEW_TAG}${CURRENT_DIR/\[FLAC\]/\[MP3 V0\]}"
+    DIR_320="${REVIEW_TAG}${CURRENT_DIR/\[FLAC\]/\[MP3 320\]}"
+fi
+
+mkdir -p "../$DIR_V0"
+mkdir -p "../$DIR_320"
+[[ "$IS_24BIT" -eq 1 ]] && mkdir -p "../$DIR_16"
+
+# 3. Create a secure temporary directory and set a fail-safe cleanup trap
+TMP_DIR=$(mktemp -d)
+trap 'rm -rf "${TMP_DIR:?TMP_DIR is unset or empty, aborting deletion}"' EXIT
+
+echo "Calculating and adding replay gain to FLAC files..."
+# 4. Add replay gain to all FLAC files
+metaflac --add-replay-gain *.flac
+
+echo "Starting conversion and tagging..."
+
+TOTAL_FILES=$(ls *.flac | wc -l)
+FILE_NUM=0
+
+# 5. Loop through and process all .flac files
+for f in *.flac; do
+    base_name="${f%.flac}"
+    FILE_NUM=$((FILE_NUM + 1))
+    echo "[$FILE_NUM/$TOTAL_FILES] $f"
+
+    # --- METADATA EXTRACTION ---
+    # We use sed 's/^[^=]*=//' to strip the "TAGNAME=" portion from the metaflac output
+    TITLE=$(metaflac --show-tag=TITLE "$f" | sed 's/^[^=]*=//' | head -n 1)
+    ARTIST=$(metaflac --show-tag=ARTIST "$f" | sed 's/^[^=]*=//' | head -n 1)
+    ALBUMARTIST=$(metaflac --show-tag=ALBUMARTIST "$f" | sed 's/^[^=]*=//' | head -n 1)
+    ALBUM=$(metaflac --show-tag=ALBUM "$f" | sed 's/^[^=]*=//' | head -n 1)
+    
+    # Grab the date and slice only the first 4 characters for the Year
+    DATE=$(metaflac --show-tag=DATE "$f" | sed 's/^[^=]*=//' | head -n 1)
+    YEAR=${DATE:0:4} 
+    
+    TRACKNUMBER=$(metaflac --show-tag=TRACKNUMBER "$f" | sed 's/^[^=]*=//' | head -n 1)
+    TRACKTOTAL=$(metaflac --show-tag=TRACKTOTAL "$f" | sed 's/^[^=]*=//' | head -n 1)
+
+    # Combine Track Number and Track Total into ID3 standard (e.g., 04/12)
+    TRACK=""
+    if [[ -n "$TRACKNUMBER" && -n "$TRACKTOTAL" ]]; then
+        TRACK="$TRACKNUMBER/$TRACKTOTAL"
+    elif [[ -n "$TRACKNUMBER" ]]; then
+        TRACK="$TRACKNUMBER"
+    fi
+
+    # Extract artwork to the temp folder if it exists in the FLAC
+    COVER_TMP="$TMP_DIR/cover.jpg"
+    if metaflac --list --block-type=PICTURE "$f" | grep -q "MIME type:"; then
+        metaflac --export-picture-to="$COVER_TMP" "$f" 2>/dev/null
+    fi
+
+    # --- BUILD LAME ARGUMENTS ---
+    # We use an array to build the arguments dynamically so we don't pass empty tags
+    LAME_ARGS=(--add-id3v2 --ignore-tag-errors)
+    [[ -n "$TITLE" ]] && LAME_ARGS+=(--tt "$TITLE")
+    [[ -n "$ARTIST" ]] && LAME_ARGS+=(--ta "$ARTIST")
+    [[ -n "$ALBUM" ]] && LAME_ARGS+=(--tl "$ALBUM")
+    [[ -n "$YEAR" ]] && LAME_ARGS+=(--ty "$YEAR")
+    [[ -n "$TRACK" ]] && LAME_ARGS+=(--tn "$TRACK")
+    [[ -n "$ALBUMARTIST" ]] && LAME_ARGS+=(--tv "TPE2=$ALBUMARTIST")
+    [[ -f "$COVER_TMP" ]] && LAME_ARGS+=(--ti "$COVER_TMP")
+
+    # --- CONVERSION ---
+    # Re compress
+    flac -8fs "$f"
+
+    # Decode once to a temp WAV; every downstream tool (lame x2, sox) reads from it
+    # instead of each re-invoking the FLAC decoder on "$f".
+    WAV_TMP="$TMP_DIR/decoded.wav"
+    flac -dsf -o "$WAV_TMP" -- "$f"
+
+    # Pass to V0
+    echo lame -V0 --vbr-new --replaygain-accurate --silent "${LAME_ARGS[@]}" "$WAV_TMP" "../$DIR_V0/$base_name.mp3"
+    lame -V0 --vbr-new --replaygain-accurate --silent "${LAME_ARGS[@]}" "$WAV_TMP" "../$DIR_V0/$base_name.mp3"
+
+    # Pass to 320 CBR
+    echo lame -b 320 --replaygain-accurate --silent "${LAME_ARGS[@]}" "$WAV_TMP" "../$DIR_320/$base_name.mp3"
+    lame -b 320 --replaygain-accurate --silent "${LAME_ARGS[@]}" "$WAV_TMP" "../$DIR_320/$base_name.mp3"
+
+    # Downsample to 16-bit FLAC (24bits source folders only)
+    if [[ "$IS_24BIT" -eq 1 ]]; then
+        DEST_16="../$DIR_16/$base_name.flac"
+        SRC_RATE=$(metaflac --show-sample-rate "$f")
+        TARGET_RATE=$(find_downsample_rate "$SRC_RATE")
+        SOX_RATE_ARGS=()
+        [[ "$TARGET_RATE" -ne "$SRC_RATE" ]] && SOX_RATE_ARGS=(rate "$TARGET_RATE")
+        echo sox "input.flac" -R -G -b 16 -t wav - rate -v -L "$TARGET_RATE" dither "|" flac -8fs -o output.flac
+        sox -q "$WAV_TMP" -R -G -b 16 -t wav - -v -L "$TARGET_RATE" dither | flac -8fs -o "$DEST_16" -
+        # Skip REPLAYGAIN_* tags here: they were computed against the 24-bit source and
+        # would be stale; accurate values get (re)computed for the 16-bit audio below.
+        metaflac --export-tags-to=- "$f" | grep -v '^REPLAYGAIN_' | metaflac --import-tags-from=- "$DEST_16"
+        [[ -f "$COVER_TMP" ]] && metaflac --import-picture-from="$COVER_TMP" "$DEST_16"
+    fi
+
+    # Clean up the temp cover and decoded WAV before the next loop iteration
+    rm -f "$COVER_TMP" "$WAV_TMP"
+done
+
+if [[ "$IS_24BIT" -eq 1 ]]; then
+    echo "Recalculating replay gain for the downsampled 16-bit FLAC files..."
+    metaflac --add-replay-gain "../$DIR_16"/*.flac
+fi
+
+# lame's --replaygain-accurate only sees one track at a time, so it can only write track
+# gain. mp3gain (run here across the whole folder, with no -r/-a) writes proper album
+# gain too, purely as an APE tag -- it does not touch the encoded audio.
+echo "Calculating album replay gain for MP3 files..."
+mp3gain -q "../$DIR_V0"/*.mp3
+mp3gain -q "../$DIR_320"/*.mp3
+
+echo "Copying non-FLAC files (cover art, logs, cues, etc.)..."
+# 6. Loop through all files to copy the non-FLAC ones
+for item in *; do
+    if [[ "$item" != *.flac && -e "$item" ]]; then
+        cp -r "$item" "../$DIR_V0/"
+        cp -r "$item" "../$DIR_320/"
+        [[ "$IS_24BIT" -eq 1 ]] && cp -r "$item" "../$DIR_16/"
+    fi
+done
+
+echo "Process complete! Your fully tagged MP3 folders are ready."

@@ -1,0 +1,106 @@
+#!/bin/bash
+# Remove what devcontainer-up / the devcontainer CLI left in podman:
+#   - dev containers (label devcontainer.local_folder), plus the other containers and
+#     networks of their Compose projects
+#   - the vsc-* images the CLI builds per workspace, and dangling layers
+#   - the compose override files devcontainer-up writes
+#   - with --volumes: the per-workspace claude-state-* volumes (Claude sessions/login)
+# Base images (e.g. mcr.microsoft.com/devcontainers/base) and the host setup (D-Bus
+# proxy service, SELinux module) are left alone.
+#
+# Usage: devcontainer-clean [-n|--dry-run] [-y|--yes] [--volumes]
+set -euo pipefail
+
+OVERRIDE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/devcontainer-up"
+
+DRY_RUN=0
+YES=0
+VOLUMES=0
+for arg in "$@"; do
+    case "$arg" in
+        -n | --dry-run) DRY_RUN=1 ;;
+        -y | --yes) YES=1 ;;
+        --volumes) VOLUMES=1 ;;
+        -h | --help)
+            sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'
+            exit 0
+            ;;
+        *)
+            echo "Unknown option: $arg (see --help)" >&2
+            exit 1
+            ;;
+    esac
+done
+
+# === COLLECT ===
+mapfile -t DEV_CONTAINERS < <(podman ps -aq --filter label=devcontainer.local_folder)
+
+# Compose projects the dev containers belong to: their other services and networks go too
+mapfile -t PROJECTS < <(
+    for c in "${DEV_CONTAINERS[@]}"; do
+        podman inspect "$c" --format '{{index .Config.Labels "com.docker.compose.project"}}'
+    done | grep -v '^$' | sort -u
+)
+CONTAINERS=("${DEV_CONTAINERS[@]}")
+NETWORKS=()
+for p in "${PROJECTS[@]}"; do
+    mapfile -t -O "${#CONTAINERS[@]}" CONTAINERS < <(podman ps -aq --filter "label=com.docker.compose.project=$p")
+    mapfile -t -O "${#NETWORKS[@]}" NETWORKS < <(podman network ls -q --filter "label=com.docker.compose.project=$p")
+done
+mapfile -t CONTAINERS < <(printf '%s\n' "${CONTAINERS[@]}" | grep -v '^$' | sort -u)
+
+mapfile -t IMAGES < <(podman images --format '{{.Repository}}:{{.Tag}}' | grep '^localhost/vsc-' || true)
+
+STATE_VOLUMES=()
+if [[ $VOLUMES -eq 1 ]]; then
+    mapfile -t STATE_VOLUMES < <(podman volume ls -q --filter name='^claude-state-')
+fi
+
+# === SHOW ===
+show() { # title, items...
+    local title="$1"
+    shift
+    echo "$title ($#):"
+    [[ $# -gt 0 ]] && printf '  %s\n' "$@"
+    return 0
+}
+
+if [[ ${#CONTAINERS[@]} -gt 0 ]]; then
+    echo "Containers (${#CONTAINERS[@]}):"
+    podman inspect "${CONTAINERS[@]}" \
+        --format '{{.Name}}  {{.State.Status}}  {{index .Config.Labels "devcontainer.local_folder"}}' | sed 's/^/  /'
+else
+    echo "Containers (0):"
+fi
+show "Compose networks" "${NETWORKS[@]}"
+show "Images" "${IMAGES[@]}"
+if [[ $VOLUMES -eq 1 ]]; then
+    show "Claude state volumes" "${STATE_VOLUMES[@]}"
+else
+    echo "Claude state volumes: kept (pass --volumes to remove them)"
+fi
+[[ -d "$OVERRIDE_DIR" ]] && echo "Compose override files: $OVERRIDE_DIR"
+
+TOTAL=$((${#CONTAINERS[@]} + ${#NETWORKS[@]} + ${#IMAGES[@]} + ${#STATE_VOLUMES[@]}))
+if [[ $TOTAL -eq 0 && ! -d "$OVERRIDE_DIR" ]]; then
+    echo "Nothing to clean."
+    exit 0
+fi
+if [[ $DRY_RUN -eq 1 ]]; then
+    echo "Dry run: nothing removed."
+    exit 0
+fi
+if [[ $YES -eq 0 ]]; then
+    read -rp "Remove all of the above? [y/N] " answer
+    [[ "$answer" == [yY]* ]] || { echo "Aborted."; exit 1; }
+fi
+
+# === REMOVE ===
+# Order matters: containers before the networks and images they use
+[[ ${#CONTAINERS[@]} -gt 0 ]] && podman rm -f "${CONTAINERS[@]}" >/dev/null
+[[ ${#NETWORKS[@]} -gt 0 ]] && podman network rm "${NETWORKS[@]}" >/dev/null
+[[ ${#IMAGES[@]} -gt 0 ]] && podman rmi "${IMAGES[@]}" >/dev/null
+[[ ${#STATE_VOLUMES[@]} -gt 0 ]] && podman volume rm "${STATE_VOLUMES[@]}" >/dev/null
+podman image prune -f >/dev/null
+rm -rf "$OVERRIDE_DIR"
+echo "Done."

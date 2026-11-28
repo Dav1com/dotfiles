@@ -1,0 +1,299 @@
+#!/usr/bin/env python3
+"""Suspension blockers over the session D-Bus, enforced through GNOME Caffeine.
+
+While at least one blocker is held, the Caffeine extension (caffeine@patapon.info) is
+kept on, so the session never goes idle / suspends. Caffeine is driven through its
+`cli-toggle` key: the extension keeps it in sync with its real on/off state and flips the
+toggle when it is written with a different value (`user-enabled` is only a record that
+the extension writes, nothing reacts to it). When the
+last blocker is freed, Caffeine is put back to whatever state it had before the first one.
+
+D-Bus API (session bus):
+  name/interface  cl.davicom.SuspendBlocker
+  object          /cl/davicom/SuspendBlocker
+  Acquire(s reason, b persistent) -> u cookie
+      persistent=false: freed automatically when the caller disconnects (or crashes).
+      persistent=true:  kept until Release(cookie); for one-shot callers like gdbus.
+  Release(u cookie)              unknown cookie -> cl.davicom.SuspendBlocker.Error.UnknownCookie
+  List() -> a(uss)               (cookie, reason, owner) of each active blocker
+  signal BlockersChanged(u count)
+
+  e.g. gdbus call --session -d cl.davicom.SuspendBlocker -o /cl/davicom/SuspendBlocker \
+         -m cl.davicom.SuspendBlocker.Acquire "backup" true
+
+CLI:
+  suspend-blocker daemon                     run the service
+  suspend-blocker acquire <reason>           persistent blocker, prints its cookie
+  suspend-blocker release <cookie>
+  suspend-blocker list
+  suspend-blocker run <reason> -- <cmd...>   hold a blocker while cmd runs
+
+Start it with the session, e.g. ~/.config/systemd/user/suspend-blocker.service:
+  [Unit]
+  Description=Suspension blockers (GNOME Caffeine)
+  PartOf=graphical-session.target
+  After=graphical-session.target
+  [Service]
+  ExecStart=%h/Desktop/Productive/repos/scripts/suspend-blocker daemon
+  Restart=on-failure
+  [Install]
+  WantedBy=graphical-session.target
+then: systemctl --user daemon-reload && systemctl --user enable --now suspend-blocker
+"""
+
+import argparse
+import os
+import signal
+import subprocess
+import sys
+
+import gi
+
+gi.require_version("Gio", "2.0")
+gi.require_version("GLib", "2.0")
+from gi.repository import Gio, GLib  # noqa: E402
+
+BUS_NAME = "cl.davicom.SuspendBlocker"
+OBJECT_PATH = "/cl/davicom/SuspendBlocker"
+INTERFACE = "cl.davicom.SuspendBlocker"
+ERR_UNKNOWN_COOKIE = INTERFACE + ".Error.UnknownCookie"
+
+CAFFEINE_SCHEMA = "org.gnome.shell.extensions.caffeine"
+CAFFEINE_KEY = "cli-toggle"
+CAFFEINE_SCHEMA_DIRS = [
+    os.path.expanduser("~/.local/share/gnome-shell/extensions/caffeine@patapon.info/schemas"),
+    "/usr/share/gnome-shell/extensions/caffeine@patapon.info/schemas",
+]
+
+INTROSPECTION_XML = f"""
+<node>
+  <interface name="{INTERFACE}">
+    <method name="Acquire">
+      <arg type="s" name="reason" direction="in"/>
+      <arg type="b" name="persistent" direction="in"/>
+      <arg type="u" name="cookie" direction="out"/>
+    </method>
+    <method name="Release">
+      <arg type="u" name="cookie" direction="in"/>
+    </method>
+    <method name="List">
+      <arg type="a(uss)" name="blockers" direction="out"/>
+    </method>
+    <signal name="BlockersChanged">
+      <arg type="u" name="count"/>
+    </signal>
+  </interface>
+</node>
+"""
+
+
+def log(msg):
+    print(f"suspend-blocker: {msg}", file=sys.stderr, flush=True)
+
+
+def caffeine_settings():
+    """Gio.Settings for Caffeine, whose schema ships inside the extension, not system-wide."""
+    default = Gio.SettingsSchemaSource.get_default()
+    schema = default.lookup(CAFFEINE_SCHEMA, True) if default else None
+    for d in CAFFEINE_SCHEMA_DIRS:
+        if schema:
+            break
+        if os.path.isfile(os.path.join(d, "gschemas.compiled")):
+            src = Gio.SettingsSchemaSource.new_from_directory(d, default, False)
+            schema = src.lookup(CAFFEINE_SCHEMA, False)
+    if not schema:
+        sys.exit("suspend-blocker: Caffeine's GSettings schema not found (is the extension installed?)")
+    return Gio.Settings.new_full(schema, None, None)
+
+
+class Daemon:
+    def __init__(self):
+        self.settings = caffeine_settings()
+        self.settings.connect(f"changed::{CAFFEINE_KEY}", self._on_caffeine_changed)
+        self.blockers = {}  # cookie -> (reason, owner unique name, persistent)
+        self.watches = {}  # owner unique name -> bus watch id (non-persistent owners only)
+        self.next_cookie = 1
+        self.prior = None  # Caffeine's state before the first blocker
+        self.conn = None
+        self.loop = GLib.MainLoop()
+        self.exit_code = 0
+        self.iface = Gio.DBusNodeInfo.new_for_xml(INTROSPECTION_XML).interfaces[0]
+
+    # --- Caffeine ----------------------------------------------------------------
+
+    def _caffeine(self):
+        return self.settings.get_boolean(CAFFEINE_KEY)
+
+    def _set_caffeine(self, value):
+        self.settings.set_boolean(CAFFEINE_KEY, value)
+        Gio.Settings.sync()
+
+    def _on_caffeine_changed(self, settings, key):
+        if self.blockers and not self._caffeine():
+            log(f"Caffeine turned off while {len(self.blockers)} blocker(s) held; re-enabling")
+            self._set_caffeine(True)
+
+    def _changed(self, before):
+        count = len(self.blockers)
+        if before == 0 and count > 0:
+            self.prior = self._caffeine()
+            self._set_caffeine(True)
+            log(f"blocking suspension (Caffeine was {'on' if self.prior else 'off'})")
+        elif before > 0 and count == 0:
+            self._set_caffeine(self.prior)
+            log(f"no blockers left; Caffeine restored to {'on' if self.prior else 'off'}")
+            self.prior = None
+        if self.conn:
+            self.conn.emit_signal(None, OBJECT_PATH, INTERFACE, "BlockersChanged",
+                                  GLib.Variant("(u)", (count,)))
+
+    # --- Blockers ----------------------------------------------------------------
+
+    def acquire(self, reason, owner, persistent):
+        cookie = self.next_cookie
+        self.next_cookie = self.next_cookie % 0xFFFFFFFF + 1  # wraps, never 0
+        before = len(self.blockers)
+        self.blockers[cookie] = (reason, owner, persistent)
+        if not persistent and owner not in self.watches:
+            self.watches[owner] = Gio.bus_watch_name_on_connection(
+                self.conn, owner, Gio.BusNameWatcherFlags.NONE, None, self._on_owner_vanished)
+        log(f"acquired #{cookie} '{reason}' by {owner}{' (persistent)' if persistent else ''}")
+        self._changed(before)
+        return cookie
+
+    def release(self, cookie, why="released"):
+        if cookie not in self.blockers:
+            return False
+        before = len(self.blockers)
+        reason, owner, _ = self.blockers.pop(cookie)
+        log(f"{why} #{cookie} '{reason}'")
+        if owner in self.watches and not any(
+                o == owner and not p for _, o, p in self.blockers.values()):
+            Gio.bus_unwatch_name(self.watches.pop(owner))
+        self._changed(before)
+        return True
+
+    def _on_owner_vanished(self, conn, owner):
+        for cookie in [c for c, (_, o, p) in self.blockers.items() if o == owner and not p]:
+            self.release(cookie, why=f"{owner} disconnected, auto-released")
+
+    # --- D-Bus -------------------------------------------------------------------
+
+    def _on_method_call(self, conn, sender, path, iface, method, params, invocation):
+        if method == "Acquire":
+            reason, persistent = params.unpack()
+            cookie = self.acquire(reason, sender, persistent)
+            invocation.return_value(GLib.Variant("(u)", (cookie,)))
+        elif method == "Release":
+            (cookie,) = params.unpack()
+            if self.release(cookie):
+                invocation.return_value(None)
+            else:
+                invocation.return_dbus_error(ERR_UNKNOWN_COOKIE, f"no blocker with cookie {cookie}")
+        elif method == "List":
+            items = [(c, r, o) for c, (r, o, _) in sorted(self.blockers.items())]
+            invocation.return_value(GLib.Variant("(a(uss))", (items,)))
+
+    def _on_bus_acquired(self, conn, name):
+        self.conn = conn
+        conn.register_object(OBJECT_PATH, self.iface, self._on_method_call, None, None)
+
+    def _on_name_acquired(self, conn, name):
+        log(f"listening as {name}")
+
+    def _on_name_lost(self, conn, name):
+        log(f"could not own {name} (already running, or no session bus)")
+        self.exit_code = 1
+        self.loop.quit()
+
+    def _on_signal(self):
+        if self.blockers:
+            self.blockers.clear()  # first, so _on_caffeine_changed doesn't re-enable it
+            self._set_caffeine(self.prior)
+            log(f"exiting; Caffeine restored to {'on' if self.prior else 'off'}")
+        self.loop.quit()
+        return GLib.SOURCE_REMOVE
+
+    def run(self):
+        try:
+            gi.require_version("GLibUnix", "2.0")
+            from gi.repository import GLibUnix
+            signal_add = GLibUnix.signal_add
+        except (ImportError, ValueError):
+            signal_add = GLib.unix_signal_add
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal_add(GLib.PRIORITY_DEFAULT, sig, self._on_signal)
+        owner_id = Gio.bus_own_name(Gio.BusType.SESSION, BUS_NAME, Gio.BusNameOwnerFlags.NONE,
+                                    self._on_bus_acquired, self._on_name_acquired,
+                                    self._on_name_lost)
+        self.loop.run()
+        Gio.bus_unown_name(owner_id)
+        return self.exit_code
+
+
+# --- Client ------------------------------------------------------------------------
+
+
+def call(conn, method, args=None, reply_type=None):
+    try:
+        reply = conn.call_sync(BUS_NAME, OBJECT_PATH, INTERFACE, method, args,
+                               GLib.VariantType(reply_type) if reply_type else None,
+                               Gio.DBusCallFlags.NONE, -1, None)
+    except GLib.Error as e:
+        msg = e.message
+        if msg.startswith("GDBus.Error:"):  # "GDBus.Error:<name>: <text>"
+            msg = msg.split(": ", 1)[-1]
+        sys.exit(f"suspend-blocker: {method} failed: {msg}")
+    return reply.unpack() if reply else None
+
+
+def main():
+    p = argparse.ArgumentParser(description="Suspension blockers over D-Bus, enforced via GNOME Caffeine.")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("daemon", help="run the D-Bus service")
+    a = sub.add_parser("acquire", help="add a persistent blocker and print its cookie")
+    a.add_argument("reason")
+    r = sub.add_parser("release", help="free a blocker")
+    r.add_argument("cookie", type=int)
+    sub.add_parser("list", help="list active blockers")
+    x = sub.add_parser("run", help="hold a blocker while a command runs")
+    x.add_argument("reason")
+    x.add_argument("command", nargs=argparse.REMAINDER)
+    args = p.parse_args()
+
+    if args.cmd == "daemon":
+        return Daemon().run()
+
+    try:
+        conn = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    except GLib.Error as e:
+        sys.exit(f"suspend-blocker: no session bus: {e.message}")
+
+    if args.cmd == "acquire":
+        (cookie,) = call(conn, "Acquire", GLib.Variant("(sb)", (args.reason, True)), "(u)")
+        print(cookie)
+    elif args.cmd == "release":
+        call(conn, "Release", GLib.Variant("(u)", (args.cookie,)))
+    elif args.cmd == "list":
+        for cookie, reason, owner in call(conn, "List", None, "(a(uss))")[0]:
+            print(f"{cookie}\t{reason}\t{owner}")
+    elif args.cmd == "run":
+        cmd = args.command[1:] if args.command[:1] == ["--"] else args.command
+        if not cmd:
+            p.error("run: missing command")
+        # Non-persistent: if we die, our bus connection closes and the daemon frees it.
+        (cookie,) = call(conn, "Acquire", GLib.Variant("(sb)", (args.reason, False)), "(u)")
+        # Ctrl-C goes to the whole process group; let the child handle it, then clean up.
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        try:
+            rc = subprocess.call(cmd, preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+        except OSError as e:
+            print(f"suspend-blocker: {cmd[0]}: {e.strerror}", file=sys.stderr)
+            rc = 127
+        call(conn, "Release", GLib.Variant("(u)", (cookie,)))
+        return 128 - rc if rc < 0 else rc
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

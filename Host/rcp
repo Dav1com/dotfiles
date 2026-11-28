@@ -1,0 +1,30 @@
+#!/bin/bash
+
+# === CONFIGURATION ===
+LOCAL_DIR="$1"               # First argument: the folder to search
+#REMOTE_USER="$2"             # Second argument: remote username
+REMOTE_HOST="$2"             # Third argument: remote host (e.g., example.com)
+REMOTE_DIR="$3"              # Fourth argument: remote target directory
+shift 3                      # Shift positional args to get the list of extensions
+EXTENSIONS=("$@")            # Remaining arguments: extensions (e.g., .txt .jpg)
+
+# === VALIDATION ===
+if [[ -z "$LOCAL_DIR" || -z "$REMOTE_HOST" || -z "$REMOTE_DIR" || ${#EXTENSIONS[@]} -eq 0 ]]; then
+    echo "Usage: $0 <local_dir> <remote_user> <remote_host> <remote_dir> <.ext1> <.ext2> ..."
+    exit 1
+fi
+
+# === FIND AND RSYNC FILES ===
+# Create a temporary directory to stage the files
+TMP_DIR=$(mktemp -d)
+
+# Find and copy matching files to temporary directory (flattening)
+for ext in "${EXTENSIONS[@]}"; do
+    find "$LOCAL_DIR" -type f -name "*$ext" -exec cp "{}" "$TMP_DIR" \;
+done
+
+# Rsync all staged files to remote directory (flattened)
+rsync -a --progress "$TMP_DIR/" "$REMOTE_HOST:$REMOTE_DIR/"
+
+# Clean up
+rm -r "$TMP_DIR"

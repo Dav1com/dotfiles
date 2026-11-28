@@ -1,0 +1,17 @@
+# Template: install.sh replaces @BIN_DIR@ and installs it to ~/.config/systemd/user/
+[Unit]
+Description=Filtered D-Bus session proxy for devcontainers
+After=dbus.socket
+Requires=dbus.socket
+
+[Service]
+# Creates /run/user/1000/devcontainer-dbus (the DBUS_DIR devcontainer-up binds)
+RuntimeDirectory=devcontainer-dbus
+# Keep the directory across restarts: containers bind the directory, so a new one would leave them on a stale copy
+RuntimeDirectoryPreserve=yes
+ExecStartPre=-/usr/bin/rm -f %t/devcontainer-dbus/bus
+ExecStart=/usr/bin/xdg-dbus-proxy unix:path=%t/bus %t/devcontainer-dbus/bus --filter --talk=org.freedesktop.Notifications --talk=cl.davicom.SuspendBlocker
+Restart=on-failure
+
+[Install]
+WantedBy=default.target

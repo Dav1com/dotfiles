@@ -1,0 +1,14 @@
+# Template: install.sh replaces @BIN_DIR@ and installs it to ~/.config/systemd/user/
+[Unit]
+Description=Suspension blockers over D-Bus (keeps GNOME Caffeine on)
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=dbus
+BusName=cl.davicom.SuspendBlocker
+ExecStart=@BIN_DIR@/suspend-blocker daemon
+Restart=on-failure
+
+[Install]
+WantedBy=graphical-session.target

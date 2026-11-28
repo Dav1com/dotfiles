@@ -1,0 +1,27 @@
+; SELinux type for my devcontainers: a normal container (udica templates) that can
+; also reach the host sockets devcontainer-up bind-mounts in. Processes run as
+; devcontainer.process; containers use it via devcontainer-podman.
+;
+; It gets no access to the home directory (user_home_t): devcontainer-up relabels the
+; workspace to container_file_t (the label podman's `z` mount option sets), which the
+; container domain can already fully use, symlinks and executables included.
+;
+; Install (writes the policy store in /etc/selinux):
+;   sudo semodule -i devcontainer.cil /usr/share/udica/templates/{base_container,net_container}.cil
+; Remove:
+;   sudo semodule -r devcontainer
+
+(block devcontainer
+	(blockinherit container)             ; base container domain
+	(blockinherit net_container)         ; network access like container_t
+
+	; Host sockets: D-Bus proxy (devcontainer-dbus/) and ssh-agent (gcr/ssh), both user_tmp_t
+	(allow process user_tmp_t (dir (getattr search open read)))
+	(allow process user_tmp_t (sock_file (getattr open read write append)))
+	; Their listeners: xdg-dbus-proxy, gcr-ssh-agent and systemd --user (socket activation)
+	(allow process unconfined_t (unix_stream_socket (connectto)))
+	; memfds created in the container are labelled tmpfs_t; mapping them is how
+	; processes share memory: Wayland keymaps and window buffers handed to a nested
+	; compositor (sway), Chromium/Electron IPC.
+	(allow process tmpfs_t (file (map)))
+)

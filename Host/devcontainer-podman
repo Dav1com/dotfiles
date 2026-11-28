@@ -1,0 +1,80 @@
+#!/bin/bash
+# podman wrapper for the devcontainer CLI (--docker-path): containers it creates run
+# as the devcontainer.process SELinux type (see devcontainer.cil). Everything else
+# is passed through untouched.
+#
+# Compose projects: the CLI runs `<docker-path> compose ...`, so the compose file in
+# $DEVCONTAINER_COMPOSE_OVERRIDE (written by devcontainer-up, it puts the dev
+# container's service on the SELinux type and names it) is appended after the CLI's own
+# -f files.
+#
+# Single containers: `run`/`create` get --name "$DEVCONTAINER_NAME" (set by devcontainer-up)
+# unless devcontainer.json's runArgs already pass a --name.
+
+LABEL_OPT="--security-opt=label=type:devcontainer.process"
+
+# The CLI adds `--security-opt label=disable` (with --userns=keep-id) for podman, which
+# would override LABEL_OPT and run the container unconfined (spc_t): drop it, keep the rest.
+run_labeled() {
+    local args=() skip=0 has_name=0 a
+    for a in "${@:2}"; do
+        if [[ $skip -eq 1 ]]; then
+            skip=0
+            [[ "$a" == label=disable ]] && continue
+            args+=(--security-opt "$a")
+            continue
+        fi
+        case "$a" in
+            --security-opt) skip=1 ;;
+            --security-opt=label=disable) ;;
+            --name | --name=*)
+                has_name=1
+                args+=("$a")
+                ;;
+            *) args+=("$a") ;;
+        esac
+    done
+    if [[ -n "${DEVCONTAINER_NAME:-}" && $has_name -eq 0 ]]; then
+        args=(--name "$DEVCONTAINER_NAME" "${args[@]}")
+    fi
+    exec podman $1 "$LABEL_OPT" "${args[@]}"
+}
+
+compose() {
+    local args=("$@") last_file=-1 i=0
+    # Only scan the global options before the subcommand (e.g. `logs -f` means follow)
+    while [[ $i -lt ${#args[@]} && "${args[i]}" == -* ]]; do
+        case "${args[i]}" in
+            -f | --file)
+                last_file=$((i + 1))
+                i=$((i + 2))
+                ;;
+            -p | --project-name | --env-file | --project-directory | --profile | --ansi | --progress)
+                i=$((i + 2))
+                ;;
+            *)
+                i=$((i + 1))
+                ;;
+        esac
+    done
+
+    if [[ -n "${DEVCONTAINER_COMPOSE_OVERRIDE:-}" && $last_file -ge 0 ]]; then
+        exec podman compose "${args[@]:0:last_file+1}" -f "$DEVCONTAINER_COMPOSE_OVERRIDE" "${args[@]:last_file+1}"
+    fi
+    exec podman compose "$@"
+}
+
+case "$1" in
+    run | create)
+        run_labeled "$1" "${@:2}"
+        ;;
+    container)
+        if [[ "$2" == run || "$2" == create ]]; then
+            run_labeled "container $2" "${@:3}"
+        fi
+        ;;
+    compose)
+        compose "${@:2}"
+        ;;
+esac
+exec podman "$@"

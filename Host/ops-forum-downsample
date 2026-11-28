@@ -1,0 +1,174 @@
+#!/usr/bin/env -S bash
+#
+# Date:     2026-01-08
+# Name:     downsample.sh
+# Purpose:  Use sox to convert file(s) to various output formats
+# From:     Your friends at orpheus
+
+# ---------------
+# Housekeeping
+# ---------------
+
+set -e
+tWARN=$'\033[1m\033[38;5;203m\033[48;5;124m WARN \033[0m'
+tINFO=$'\033[1m\033[38;5;10m\033[48;5;28m INFO \033[0m'
+tPAUSE=$'\e[0;1;38;5;54;48;5;219m PAUSE \033[0m'
+tINPUT=$'\e[0;1;38;5;54;48;5;219m INPUT \033[0m'
+function LINE_BREAKS { printf '\n\n\n'; } 
+
+LINE_BREAKS;
+echo "$tINFO  $0"
+echo "$tINFO  Use sox to convert file(s) to various output formats."
+echo "$tINFO  Usage: $0 <files>"
+
+# ---------------
+# Business
+# ---------------
+
+if [[ $# -lt 1 ]]; then 
+   echo "$tWARN  This requires an argument of files"
+   exit 88
+elif [[ -d "$1" ]]; then 
+   echo "$tWARN This requires a parameter of files"
+   exit 99
+fi
+
+command -v sox >/dev/null 2>&1 || { echo >&2 "$tWARN I require sox but it's not installed.
+   Aborting."; exit 1; }
+
+LINE_BREAKS;
+PS3="$tINPUT Please choose an output format: "
+items=("16-bit_44.1KHz" "16-bit_48KHz" "24-bit_88.1KHz" "24-bit_96KHz")
+
+select item in "${items[@]}" Quit;
+do
+   case "$REPLY" in
+      1) echo "Selected #$REPLY - $item" && BIT_RATE=44100 && BIT_DEPTH=16 && stub="16441" && break;; 
+      2) echo "Selected #$REPLY - $item" && BIT_RATE=48000 && BIT_DEPTH=16 && stub="1648" && break;; 
+      3) echo "Selected #$REPLY - $item" && BIT_RATE=88200 && BIT_DEPTH=24 && stub="24882" && break;; 
+      4) echo "Selected #$REPLY - $item" && BIT_RATE=96000 && BIT_DEPTH=24 && stub="2496" && break;; 
+      5) echo "$tINFO Exiting." && exit 0;;
+      *) echo "Unknown choice"; exit 4;;
+   esac
+done
+
+read -p "$tPAUSE Press [Enter] to begin..."
+echo "$tINFO Starting..."
+
+pwd="${PWD}"
+
+# ---------------
+# Define some reusable functions
+# ---------------
+
+# multi-threaded & buffer defaults are good on Mac; may need to adjust for your system.
+
+function DO_THE_WORK {
+   sox --show-progress --multi-threaded --buffer 131072 "$1" -G -b "$BIT_DEPTH" "$OUTDIR/$filename" rate -v -L "$BIT_RATE" dither;
+}
+
+function MANAGE_THE_WORK {
+   filedir=$(dirname "$1")
+   filename=$(basename "$1")
+   # handle absolute and relative pathnames 
+   if [ "${filedir:0:1}" == "/" ]; then
+      OUTDIR="${filedir}/converted_${stub}"
+   else
+      OUTDIR="$pwd/${filedir}/converted_${stub}"
+   fi
+   mkdir -p "$OUTDIR" # You could warn if this fails with || echo "$WARN Failed to create $OUTDIR."   
+
+   if [[ $filename == *.[Ff][Ll][Aa][Cc] ]]; then
+      # check if destination exists
+      if [[ -f "$OUTDIR/$filename" && $PERMISSION_TO_OVERWRITE = false ]]; then
+         echo ""
+         echo "$tWARN Filename $OUTDIR/$filename already exists."
+         while true; do
+            read -p "$tINPUT Do you want to proceed? (y/n/Always) " yna
+            yna=${yna:0:1}
+            case $yna in 
+            [yY] )   LINE_BREAKS;
+                  echo "$tINFO Overwriting...."
+                  if DO_THE_WORK "$1"; then
+                     return 0
+                  fi
+                  return 1;;
+            [nN] )   
+                  echo "$tWARN Skipping...";
+                  return 1;;
+            [aA] )   LINE_BREAKS;
+                  echo "$tINFO Overwriting all...";
+                  PERMISSION_TO_OVERWRITE=true;
+                  if DO_THE_WORK "$1"; then
+                     return 0
+                  fi
+                  return 1;;                 
+            * ) echo "$tWARN Invalid response: hit n or (Ctrl)-C to abort";;
+            esac
+         done  
+      else
+         if DO_THE_WORK "$1"; then
+            return 0
+         fi
+         return 1
+      fi 
+   
+   else
+
+   # something not convertible
+      
+   if [[ -d "$OUTDIR/$filename" ]]; then
+      echo "$tWARN $filename is a directory. Ignored!"
+   else
+      echo "$tWARN $filename does not look like a FLAC file.   Ignored!"
+   fi
+      read -p "$tPAUSE Press [Enter] to continue or Ctrl-C to quit..."
+      return 1
+   fi
+}
+
+# ---------------
+# This is the main loop to manage the work (and do the work)
+# ---------------
+
+COUNT=1;
+PASS_COUNT=0;
+FAIL_COUNT=0;
+PERMISSION_TO_OVERWRITE=false;
+
+for i in "$@"; do
+
+   LINE_BREAKS;
+   echo "$tINFO Task $COUNT of $#"
+   if
+      MANAGE_THE_WORK "$i";
+   then
+      ((++PASS_COUNT))
+      echo "$tINFO Created $OUTDIR/$filename."
+   else
+      ((++FAIL_COUNT))
+      echo "$tWARN Error creating $OUTDIR/$filename."
+   fi;
+   ((++COUNT))  
+done
+
+# ---------------
+# Finished
+# ---------------
+
+LINE_BREAKS
+echo "$tINFO All done."
+echo "$tINFO $PASS_COUNT file(s) succeeded."
+if (( FAIL_COUNT > 0 )); then
+   echo "$tWARN $FAIL_COUNT file(s) failed."
+   if (( FAIL_COUNT > 255 )); then
+      exit 255
+   fi
+   exit "$FAIL_COUNT"
+fi
+printf " 🏁 🏁 🏁\n"
+
+# --------
+# EOF
+# --------
+

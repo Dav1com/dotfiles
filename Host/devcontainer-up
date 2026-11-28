@@ -1,0 +1,177 @@
+#!/bin/bash
+# Run `devcontainer up` for a project with my personal extras layered on top of
+# its own devcontainer.json (which --override-config would replace, not merge):
+#   - a volume so Claude Code sessions/login survive container rebuilds
+#   - the host's filtered D-Bus proxy socket, so Claude can send notifications
+#     and hold suspend-blocker blockers
+#   - the host's ssh-agent socket, so git/ssh can use my keys
+#   - my dotfiles
+# Containers are created through devcontainer-podman, which runs them (Compose
+# projects included) as the devcontainer.process SELinux type (devcontainer.cil)
+# so they can use those sockets. The workspace is relabeled for containers first.
+#
+# Usage: devcontainer-up [workspace_folder] [extra `devcontainer up` args...]
+set -euo pipefail
+
+# === CONFIGURATION ===
+DOTFILES_REPO="https://github.com/Dav1com/dotfiles"
+CLAUDE_STATE="/claude-state"                              # volume mount point in the container
+DBUS_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/devcontainer-dbus"  # from devcontainer-dbus-proxy.service
+DBUS_TARGET="/run/user/1000/devcontainer-dbus"            # where the dotfiles' fish fallback looks
+SSH_SOCK="${SSH_AUTH_SOCK:-}"                             # host agent (gcr: /run/user/1000/gcr/ssh)
+SSH_TARGET="/run/host-ssh-agent.sock"
+PODMAN_WRAPPER="devcontainer-podman"                     # must be on PATH
+SELINUX_TYPE="devcontainer.process"
+WORKSPACE_LABEL="container_file_t"                        # podman's shared (`z`) label
+
+WORKSPACE="."
+if [[ $# -gt 0 && "$1" != -* ]]; then
+    WORKSPACE="$1"
+    shift
+fi
+WORKSPACE=$(realpath "$WORKSPACE")
+
+# One volume per workspace, stable across rebuilds (keyed on the host path)
+VOLUME="claude-state-$(basename "$WORKSPACE" | tr -c 'a-zA-Z0-9_.\n-' '-')-$(printf '%s' "$WORKSPACE" | sha256sum | cut -c1-8)"
+
+# === VALIDATION ===
+if [[ ! -S "$DBUS_DIR/bus" ]]; then
+    echo "Error: D-Bus proxy socket not found at $DBUS_DIR/bus."
+    echo "Start it with: systemctl --user start devcontainer-dbus-proxy.service"
+    exit 1
+fi
+
+# === WORKSPACE LABEL ===
+# The container type has no access to the home directory, so the mounted folder gets
+# the shared container label (what podman's `z` sets), done here rather than through
+# mount options so Compose projects are covered too. The CLI mounts the git root when
+# the workspace is inside a repo. `restorecon -F` or a full relabel resets the label;
+# rerunning this script fixes it.
+MOUNT_SRC=$(git -C "$WORKSPACE" rev-parse --show-toplevel 2>/dev/null || echo "$WORKSPACE")
+if [[ "$MOUNT_SRC" == / || "$(realpath "$HOME")/" == "$MOUNT_SRC/"* ]]; then
+    echo "Error: refusing to relabel $MOUNT_SRC (it contains the home directory)."
+    exit 1
+fi
+if ! chcon -R -t "$WORKSPACE_LABEL" -l s0 "$MOUNT_SRC" 2>/dev/null; then
+    # Files owned by other uids (e.g. created by a container's subuids) can't be relabeled
+    echo "Warning: some files under $MOUNT_SRC couldn't be relabeled; the container can't use them."
+fi
+
+DC_ARGS=(--workspace-folder "$WORKSPACE" --docker-path "$PODMAN_WRAPPER")
+
+# Container name: the folder name, or <folder>-2, -3... when another workspace's container
+# (or any other container) already has it. This workspace's own container doesn't count, so
+# a rebuild (--remove-existing-container) keeps its name.
+name_taken() {
+    local owner
+    owner=$(podman container inspect "$1" \
+        --format '{{index .Config.Labels "devcontainer.local_folder"}}' 2>/dev/null) || return 1
+    [[ "$owner" != "$WORKSPACE" ]]
+}
+NAME_BASE=$(basename "$WORKSPACE" | tr -c 'a-zA-Z0-9_.\n-' '-')
+[[ "$NAME_BASE" =~ ^[a-zA-Z0-9] ]] || NAME_BASE="dev-$NAME_BASE" # podman names start alphanumeric
+CONTAINER_NAME="$NAME_BASE"
+n=2
+while name_taken "$CONTAINER_NAME"; do
+    CONTAINER_NAME="$NAME_BASE-$n"
+    n=$((n + 1))
+done
+
+# Compose projects: an extra compose file puts only the dev container's service on the
+# SELinux type and names it; devcontainer-podman appends it to every compose call the CLI
+# makes. Single-container projects: devcontainer-podman adds --name to the CLI's `run`.
+# keep-id maps my uid to the same uid inside (the CLI does this itself for single
+# containers), otherwise it shows up as root and the container user can't write the
+# workspace or reach the sockets. A user namespace can't be set per container inside a
+# pod, so podman-compose's per-project pod is turned off. That costs nothing: podman-compose
+# gives each service its own network namespace even in a pod (no shared localhost), and
+# keep-id on the whole pod would make files root sidecars write owned by a subuid.
+SERVICE=$(devcontainer read-configuration "${DC_ARGS[@]}" 2>/dev/null |
+    jq -r '.configuration.service // empty')
+if [[ -n "$SERVICE" ]]; then
+    OVERRIDE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/devcontainer-up"
+    mkdir -p "$OVERRIDE_DIR"
+    export DEVCONTAINER_COMPOSE_OVERRIDE="$OVERRIDE_DIR/$VOLUME.yml"
+    cat >"$DEVCONTAINER_COMPOSE_OVERRIDE" <<EOF
+x-podman:
+  in_pod: false
+services:
+  "$SERVICE":
+    container_name: "$CONTAINER_NAME"
+    userns_mode: keep-id
+    security_opt:
+      - "label=type:$SELINUX_TYPE"
+EOF
+else
+    export DEVCONTAINER_NAME="$CONTAINER_NAME"
+fi
+
+MOUNT_ARGS=(
+    --mount "type=volume,source=$VOLUME,target=$CLAUDE_STATE"
+    --mount "type=bind,source=$DBUS_DIR,target=$DBUS_TARGET"
+)
+ENV_ARGS=(
+    --remote-env "CLAUDE_CONFIG_DIR=$CLAUDE_STATE"
+    --remote-env "DBUS_SESSION_BUS_ADDRESS=unix:path=$DBUS_TARGET/bus"
+)
+
+# The agent is optional: without one the container still works, just without my keys.
+# gcr's socket is socket-activated by systemd, so its inode is stable and the file can be bound directly.
+SSH_ENV=""
+if [[ -S "$SSH_SOCK" ]]; then
+    MOUNT_ARGS+=(--mount "type=bind,source=$SSH_SOCK,target=$SSH_TARGET")
+    ENV_ARGS+=(--remote-env "SSH_AUTH_SOCK=$SSH_TARGET")
+    SSH_ENV="$SSH_TARGET"
+else
+    echo "Warning: no ssh-agent socket at SSH_AUTH_SOCK='$SSH_SOCK', not forwarding it."
+fi
+
+# === 1. CREATE THE CONTAINER ===
+# Lifecycle commands and dotfiles are held back until ~/.claude points at the volume,
+# so the dotfiles installer's Claude settings land in persistent storage.
+# The directory is bound rather than the socket so a proxy restart (new inode) still shows up.
+devcontainer up "${DC_ARGS[@]}" \
+    "${MOUNT_ARGS[@]}" \
+    "${ENV_ARGS[@]}" \
+    --skip-post-create \
+    "$@"
+
+# === 2. WIRE ~/.claude TO THE VOLUME ===
+# --remote-env only applies to commands run by the CLI, so the variables are also
+# written to the shell rc files for later `devcontainer exec` / `podman exec` sessions.
+# The lines are rewritten at the top of each rc file on every run, so they stay current
+# and come before the dotfiles' fish hook (which execs fish).
+devcontainer exec "${DC_ARGS[@]}" \
+    env S="$CLAUDE_STATE" B="unix:path=$DBUS_TARGET/bus" A="$SSH_ENV" sh -c '
+set -e
+# A new volume is root-owned; one filled under another uid mapping (e.g. a Compose
+# container from before keep-id) has foreign-owned contents
+if [ ! -w "$S" ] || [ -n "$(sudo find "$S" ! -user "$(id -u)" -print -quit)" ]; then
+    sudo chown -R "$(id -u):$(id -g)" "$S"
+fi
+if [ -d "$HOME/.claude" ] && [ ! -L "$HOME/.claude" ]; then
+    cp -an "$HOME/.claude/." "$S/"
+    rm -rf "$HOME/.claude"
+fi
+ln -sfn "$S" "$HOME/.claude"
+
+tag="# devcontainer-up"
+vars="CLAUDE_CONFIG_DIR=$S DBUS_SESSION_BUS_ADDRESS=$B${A:+ SSH_AUTH_SOCK=$A}"
+for rc in "$HOME/.bashrc" "$HOME/.zshrc"; do
+    [ "$rc" = "$HOME/.zshrc" ] && ! command -v zsh >/dev/null 2>&1 && continue
+    rest="$(grep -vF "$tag" "$rc" 2>/dev/null || true)"
+    {
+        for v in $vars; do printf "export %s=\"%s\" %s\n" "${v%%=*}" "${v#*=}" "$tag"; done
+        printf "%s\n" "$rest"
+    } >"$rc"
+done
+mkdir -p "$HOME/.config/fish/conf.d"
+for v in $vars; do printf "set -gx %s \"%s\"\n" "${v%%=*}" "${v#*=}"; done \
+    >"$HOME/.config/fish/conf.d/devcontainer-up.fish"
+'
+
+# === 3. LIFECYCLE COMMANDS + DOTFILES ===
+# Already-run commands and dotfiles are skipped by the CLI's markers on reruns.
+devcontainer run-user-commands "${DC_ARGS[@]}" \
+    "${ENV_ARGS[@]}" \
+    --dotfiles-repository "$DOTFILES_REPO"

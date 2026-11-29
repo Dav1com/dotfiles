@@ -120,6 +120,7 @@ link_configs() {
 	# languages.toml restricts which grammars get fetched/built, so it must be
 	# in place before build_helix_grammars runs.
 	link_file helix/languages.toml "$HOME/.config/helix/languages.toml"
+	link_file helix/config.toml "$HOME/.config/helix/config.toml"
 	link_file fish/conf.d/local-bin.fish "$HOME/.config/fish/conf.d/local-bin.fish"
 	link_file fish/conf.d/dbus-notifications.fish "$HOME/.config/fish/conf.d/dbus-notifications.fish"
 	link_file fish/conf.d/env.fish "$HOME/.config/fish/conf.d/env.fish"

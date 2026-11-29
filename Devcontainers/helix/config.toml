@@ -1,0 +1,9 @@
+# Without WAYLAND_DISPLAY, Helix would fall back to OSC 52. Instead, copy through
+# the wl-copy shim (clipboard-bridge), which forwards to the host's clipboard.
+# The bridge is write-only, so the read command just fails: Helix then pastes
+# what it last copied itself, the same as with OSC 52 (and logs an error).
+# The primary selection is left alone: writes to it are dropped, and reads fall
+# back the same way.
+[editor.clipboard-provider.custom]
+paste = { command = "wl-copy", args = ["--type", "text/plain"] }
+yank = { command = "false" }

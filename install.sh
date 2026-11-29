@@ -169,8 +169,9 @@ configure_claude() {
 	# sits idle; turns interrupted with Esc run no hook, so the hook itself watches
 	# the transcript for the interrupt. Claude only copies with wl-copy (our
 	# clipboard-bridge shim) when WAYLAND_DISPLAY is set, and falls back to OSC 52
-	# otherwise, so it gets a placeholder that points at no real socket. A value
-	# that is already set is kept.
+	# otherwise, so it gets a placeholder that points at no real socket. Effort
+	# defaults to high. A value that is already set is kept, so an effort picked
+	# with /model or /effort sticks.
 	if ! merged="$(jq --arg notify "$notify_cmd" --arg blocker "$blocker_cmd" '
 		# Add a command hook to an event unless that exact command is already there
 		def add_hook($event; $matcher; $cmd):
@@ -182,6 +183,7 @@ configure_claude() {
 		.attribution = ((.attribution // {}) + {commit: "", pr: ""})
 		| .remoteControlAtStartup = true
 		| .env.WAYLAND_DISPLAY //= "clipboard-bridge"
+		| .effortLevel //= "high"
 		| add_hook("Notification"; null; $notify)
 		| add_hook("UserPromptSubmit"; null; $blocker + " acquire")
 		| add_hook("Stop"; null; $blocker + " release")

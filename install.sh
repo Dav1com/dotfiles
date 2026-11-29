@@ -166,7 +166,10 @@ configure_claude() {
 	# honored in user settings, not project/local ones). The suspend blocker is
 	# held from prompt submit until Claude stops, the session ends, or the prompt
 	# sits idle; turns interrupted with Esc run no hook, so the hook itself watches
-	# the transcript for the interrupt.
+	# the transcript for the interrupt. Claude only copies with wl-copy (our
+	# clipboard-bridge shim) when WAYLAND_DISPLAY is set, and falls back to OSC 52
+	# otherwise, so it gets a placeholder that points at no real socket. A value
+	# that is already set is kept.
 	if ! merged="$(jq --arg notify "$notify_cmd" --arg blocker "$blocker_cmd" '
 		# Add a command hook to an event unless that exact command is already there
 		def add_hook($event; $matcher; $cmd):
@@ -177,6 +180,7 @@ configure_claude() {
 			end;
 		.attribution = ((.attribution // {}) + {commit: "", pr: ""})
 		| .remoteControlAtStartup = true
+		| .env.WAYLAND_DISPLAY //= "clipboard-bridge"
 		| add_hook("Notification"; null; $notify)
 		| add_hook("UserPromptSubmit"; null; $blocker + " acquire")
 		| add_hook("Stop"; null; $blocker + " release")

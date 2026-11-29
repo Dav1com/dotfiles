@@ -2,6 +2,8 @@
 # Run `devcontainer up` for a project with my personal extras layered on top of
 # its own devcontainer.json (which --override-config would replace, not merge):
 #   - a volume so Claude Code sessions/login survive container rebuilds
+#   - a volume shared by all devcontainers for built Helix grammars, so the
+#     dotfiles only compile them once (per Helix version, arch and libc)
 #   - the host's filtered D-Bus proxy socket, so Claude can send notifications,
 #     hold suspend blockers and copy to the host clipboard (wl-copy)
 #   - the host's ssh-agent socket, so git/ssh can use my keys
@@ -16,6 +18,8 @@ set -euo pipefail
 # === CONFIGURATION ===
 DOTFILES_REPO="https://github.com/Dav1com/dotfiles"
 CLAUDE_STATE="/claude-state"                              # volume mount point in the container
+GRAMMAR_VOLUME="helix-grammars"                           # shared by every devcontainer
+GRAMMAR_DIR="/helix-grammars"                             # where the dotfiles' install.sh looks
 DBUS_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/devcontainer-dbus"  # from devcontainer-dbus-proxy.service
 DBUS_TARGET="/run/user/1000/devcontainer-dbus"            # where the dotfiles' fish fallback looks
 SSH_SOCK="${SSH_AUTH_SOCK:-}"                             # host agent (gcr: /run/user/1000/gcr/ssh)
@@ -108,6 +112,7 @@ fi
 
 MOUNT_ARGS=(
     --mount "type=volume,source=$VOLUME,target=$CLAUDE_STATE"
+    --mount "type=volume,source=$GRAMMAR_VOLUME,target=$GRAMMAR_DIR"
     --mount "type=bind,source=$DBUS_DIR,target=$DBUS_TARGET"
 )
 ENV_ARGS=(
@@ -142,13 +147,15 @@ devcontainer up "${DC_ARGS[@]}" \
 # The lines are rewritten at the top of each rc file on every run, so they stay current
 # and come before the dotfiles' fish hook (which execs fish).
 devcontainer exec "${DC_ARGS[@]}" \
-    env S="$CLAUDE_STATE" B="unix:path=$DBUS_TARGET/bus" A="$SSH_ENV" sh -c '
+    env S="$CLAUDE_STATE" G="$GRAMMAR_DIR" B="unix:path=$DBUS_TARGET/bus" A="$SSH_ENV" sh -c '
 set -e
 # A new volume is root-owned; one filled under another uid mapping (e.g. a Compose
-# container from before keep-id) has foreign-owned contents
-if [ ! -w "$S" ] || [ -n "$(sudo find "$S" ! -user "$(id -u)" -print -quit)" ]; then
-    sudo chown -R "$(id -u):$(id -g)" "$S"
-fi
+# container from before keep-id, or a container running as root) has foreign-owned contents
+for d in "$S" "$G"; do
+    if [ ! -w "$d" ] || [ -n "$(sudo find "$d" ! -user "$(id -u)" -print -quit)" ]; then
+        sudo chown -R "$(id -u):$(id -g)" "$d"
+    fi
+done
 if [ -d "$HOME/.claude" ] && [ ! -L "$HOME/.claude" ]; then
     cp -an "$HOME/.claude/." "$S/"
     rm -rf "$HOME/.claude"

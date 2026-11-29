@@ -216,14 +216,62 @@ hook_into_rc_files() {
 	done
 }
 
+# devcontainer-up mounts a podman volume here that every devcontainer shares,
+# so grammars are only compiled by the first container per Helix version:
+# fetch skips grammars already at their pinned revision, and build skips those
+# whose .so is newer than their sources.
+GRAMMAR_CACHE="/helix-grammars"
+
+# Point ~/.config/helix/runtime/grammars (where hx --grammar fetch/build
+# write) at this container's subdirectory of the shared volume, and print the
+# lock file that guards it. Fails when there's no usable volume.
+link_shared_grammars() {
+	[ -d "$GRAMMAR_CACHE" ] && [ -w "$GRAMMAR_CACHE" ] || return 1
+	local grammars="$HOME/.config/helix/runtime/grammars" libc=glibc key shared
+	if ls /lib/ld-musl-*.so.1 >/dev/null 2>&1; then
+		libc=musl
+	fi
+	# Each Helix release pins its own grammar revisions, and the .so files are
+	# tied to the libc, so containers only share with ones that match all three.
+	key="$(hx --version | awk '{print $2}')"
+	key="${key:-unknown}-$(uname -m)-$libc"
+	shared="$GRAMMAR_CACHE/$key"
+	mkdir -p "$shared" "$(dirname "$grammars")"
+	# Grammars this container already built locally (from an earlier install
+	# without the volume) seed the cache; ones the cache already has are kept.
+	if [ -d "$grammars" ] && [ ! -L "$grammars" ]; then
+		cp -an "$grammars/." "$shared/" 2>/dev/null || true
+		rm -rf "$grammars"
+	fi
+	ln -sfn "$shared" "$grammars"
+	printf '%s\n' "$GRAMMAR_CACHE/$key.lock"
+}
+
 build_helix_grammars() {
-	# A few upstream grammar repos occasionally vanish or go private; don't let
-	# one bad grammar abort the install, and never block on a credential prompt.
-	export GIT_TERMINAL_PROMPT=0
-	log "Fetching Helix grammars"
-	hx --grammar fetch || log "Warning: some grammars failed to fetch"
-	log "Building Helix grammars"
-	hx --grammar build || log "Warning: some grammars failed to build"
+	local lock
+	if lock="$(link_shared_grammars)"; then
+		log "Using the shared Helix grammar cache ${lock%.lock}"
+	else
+		lock=""
+		log "No shared grammar cache at $GRAMMAR_CACHE, building grammars locally"
+	fi
+	(
+		# Containers starting at the same time take turns, so they don't compile
+		# into the same files; the later ones then find everything up to date.
+		if [ -n "$lock" ] && command -v flock >/dev/null 2>&1 && exec 9>"$lock"; then
+			if ! flock -n 9; then
+				log "Waiting for another container to finish building grammars"
+				flock 9 || log "Warning: couldn't lock $lock, building anyway"
+			fi
+		fi
+		# A few upstream grammar repos occasionally vanish or go private; don't let
+		# one bad grammar abort the install, and never block on a credential prompt.
+		export GIT_TERMINAL_PROMPT=0
+		log "Fetching Helix grammars"
+		hx --grammar fetch || log "Warning: some grammars failed to fetch"
+		log "Building Helix grammars"
+		hx --grammar build || log "Warning: some grammars failed to build"
+	)
 }
 
 main() {

@@ -1,0 +1,14 @@
+# Template: install.sh replaces @BIN_DIR@ and installs it to ~/.config/systemd/user/
+[Unit]
+Description=Write-only host clipboard over D-Bus (for devcontainers)
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=dbus
+BusName=cl.davicom.Clipboard
+ExecStart=@BIN_DIR@/clipboard-bridge daemon
+Restart=on-failure
+
+[Install]
+WantedBy=graphical-session.target

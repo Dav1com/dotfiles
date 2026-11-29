@@ -2,8 +2,8 @@
 # Run `devcontainer up` for a project with my personal extras layered on top of
 # its own devcontainer.json (which --override-config would replace, not merge):
 #   - a volume so Claude Code sessions/login survive container rebuilds
-#   - the host's filtered D-Bus proxy socket, so Claude can send notifications
-#     and hold suspend-blocker blockers
+#   - the host's filtered D-Bus proxy socket, so Claude can send notifications,
+#     hold suspend blockers and copy to the host clipboard (wl-copy)
 #   - the host's ssh-agent socket, so git/ssh can use my keys
 #   - my dotfiles
 # Containers are created through devcontainer-podman, which runs them (Compose

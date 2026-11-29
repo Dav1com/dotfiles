@@ -10,7 +10,7 @@ RuntimeDirectory=devcontainer-dbus
 # Keep the directory across restarts: containers bind the directory, so a new one would leave them on a stale copy
 RuntimeDirectoryPreserve=yes
 ExecStartPre=-/usr/bin/rm -f %t/devcontainer-dbus/bus
-ExecStart=/usr/bin/xdg-dbus-proxy unix:path=%t/bus %t/devcontainer-dbus/bus --filter --talk=org.freedesktop.Notifications --talk=cl.davicom.SuspendBlocker
+ExecStart=/usr/bin/xdg-dbus-proxy unix:path=%t/bus %t/devcontainer-dbus/bus --filter --talk=org.freedesktop.Notifications --talk=cl.davicom.SuspendBlocker --talk=cl.davicom.Clipboard
 Restart=on-failure
 
 [Install]

@@ -1,0 +1,201 @@
+#!/usr/bin/env python3
+"""Write-only host clipboard over the session D-Bus, for devcontainers.
+
+The daemon runs on the host and puts whatever it is sent on the Wayland clipboard with
+the host's wl-copy. Containers reach it through the filtered D-Bus proxy, where this
+script is linked in as `wl-copy`. There is deliberately no way to read the clipboard
+back, so a container can never see what the host copied.
+
+D-Bus API (session bus):
+  name/interface  cl.davicom.Clipboard
+  object          /cl/davicom/Clipboard
+  Copy(ay data, s mime_type, b primary)   mime_type "" lets wl-copy detect it
+  Clear(b primary)
+  errors: cl.davicom.Clipboard.Error.Invalid (too big, bad MIME type)
+          cl.davicom.Clipboard.Error.Failed  (wl-copy failed)
+
+CLI:
+  clipboard-bridge daemon                  run the service
+  clipboard-bridge copy [wl-copy options]  copy args or stdin through the daemon
+  wl-copy [options] [text...]              same, when invoked through a link named wl-copy
+    -t/--type MIME, -p/--primary, -n/--trim-newline, -c/--clear;
+    -o/--paste-once, -f/--foreground, -s/--seat are accepted and ignored.
+"""
+
+import argparse
+import os
+import re
+import signal
+import subprocess
+import sys
+
+import gi
+
+gi.require_version("Gio", "2.0")
+gi.require_version("GLib", "2.0")
+from gi.repository import Gio, GLib  # noqa: E402
+
+BUS_NAME = "cl.davicom.Clipboard"
+OBJECT_PATH = "/cl/davicom/Clipboard"
+INTERFACE = "cl.davicom.Clipboard"
+ERR_INVALID = INTERFACE + ".Error.Invalid"
+ERR_FAILED = INTERFACE + ".Error.Failed"
+
+WL_COPY = "/usr/bin/wl-copy"
+MAX_BYTES = 16 * 1024 * 1024
+MIME_RE = re.compile(r"^[\w.+-]+/[\w.+-]+(;.*)?$")
+
+INTROSPECTION_XML = f"""
+<node>
+  <interface name="{INTERFACE}">
+    <method name="Copy">
+      <arg type="ay" name="data" direction="in"/>
+      <arg type="s" name="mime_type" direction="in"/>
+      <arg type="b" name="primary" direction="in"/>
+    </method>
+    <method name="Clear">
+      <arg type="b" name="primary" direction="in"/>
+    </method>
+  </interface>
+</node>
+"""
+
+
+def log(msg):
+    print(f"clipboard-bridge: {msg}", file=sys.stderr, flush=True)
+
+
+class Daemon:
+    def __init__(self):
+        self.loop = GLib.MainLoop()
+        self.exit_code = 0
+        self.iface = Gio.DBusNodeInfo.new_for_xml(INTROSPECTION_XML).interfaces[0]
+
+    def _wl_copy(self, args, data, invocation):
+        try:
+            # wl-copy forks to serve the selection and the parent exits right away.
+            # The child keeps our stderr pipe open, so only stdin/stdout are pipes and
+            # its stderr goes to the journal; the exit code is what matters here.
+            proc = subprocess.run([WL_COPY, *args], input=data, stdout=subprocess.DEVNULL,
+                                  timeout=10)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            invocation.return_dbus_error(ERR_FAILED, f"wl-copy: {e}")
+            return
+        if proc.returncode != 0:
+            invocation.return_dbus_error(ERR_FAILED, f"wl-copy exited with {proc.returncode}")
+            return
+        invocation.return_value(None)
+
+    def _on_method_call(self, conn, sender, path, iface, method, params, invocation):
+        if method == "Copy":
+            data = params.get_child_value(0).get_data_as_bytes().get_data()
+            mime = params.get_child_value(1).get_string()
+            primary = params.get_child_value(2).get_boolean()
+            if len(data) > MAX_BYTES:
+                invocation.return_dbus_error(ERR_INVALID, f"data over {MAX_BYTES} bytes")
+                return
+            if mime and not MIME_RE.match(mime):
+                invocation.return_dbus_error(ERR_INVALID, f"invalid MIME type: {mime!r}")
+                return
+            args = ([f"--type={mime}"] if mime else []) + (["--primary"] if primary else [])
+            log(f"copy {len(data)} bytes{f' as {mime}' if mime else ''}"
+                f"{' to primary' if primary else ''} from {sender}")
+            self._wl_copy(args, data, invocation)
+        elif method == "Clear":
+            (primary,) = params.unpack()
+            log(f"clear{' primary' if primary else ''} from {sender}")
+            self._wl_copy(["--clear"] + (["--primary"] if primary else []), b"", invocation)
+
+    def _on_bus_acquired(self, conn, name):
+        conn.register_object(OBJECT_PATH, self.iface, self._on_method_call, None, None)
+
+    def _on_name_acquired(self, conn, name):
+        log(f"listening as {name}")
+
+    def _on_name_lost(self, conn, name):
+        log(f"could not own {name} (already running, or no session bus)")
+        self.exit_code = 1
+        self.loop.quit()
+
+    def _on_signal(self):
+        self.loop.quit()
+        return GLib.SOURCE_REMOVE
+
+    def run(self):
+        if not os.environ.get("WAYLAND_DISPLAY"):
+            log("warning: WAYLAND_DISPLAY is not set; wl-copy will fail")
+        try:
+            gi.require_version("GLibUnix", "2.0")
+            from gi.repository import GLibUnix
+            signal_add = GLibUnix.signal_add
+        except (ImportError, ValueError):
+            signal_add = GLib.unix_signal_add
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal_add(GLib.PRIORITY_DEFAULT, sig, self._on_signal)
+        owner_id = Gio.bus_own_name(Gio.BusType.SESSION, BUS_NAME, Gio.BusNameOwnerFlags.NONE,
+                                    self._on_bus_acquired, self._on_name_acquired,
+                                    self._on_name_lost)
+        self.loop.run()
+        Gio.bus_unown_name(owner_id)
+        return self.exit_code
+
+
+# --- Client ------------------------------------------------------------------------
+
+
+def call(prog, method, args):
+    try:
+        conn = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        conn.call_sync(BUS_NAME, OBJECT_PATH, INTERFACE, method, args, None,
+                       Gio.DBusCallFlags.NONE, -1, None)
+    except GLib.Error as e:
+        msg = e.message
+        if msg.startswith("GDBus.Error:"):  # "GDBus.Error:<name>: <text>"
+            msg = msg.split(": ", 1)[-1]
+        sys.exit(f"{prog}: host clipboard unavailable: {msg}")
+
+
+def copy(prog, argv):
+    p = argparse.ArgumentParser(prog=prog, description="Copy to the host clipboard.")
+    p.add_argument("-t", "--type", default="", help="MIME type (default: detect)")
+    p.add_argument("-p", "--primary", action="store_true", help="use the primary selection")
+    p.add_argument("-n", "--trim-newline", action="store_true", help="drop one trailing newline")
+    p.add_argument("-c", "--clear", action="store_true", help="clear the clipboard")
+    # Accepted for compatibility with wl-copy; meaningless here.
+    p.add_argument("-o", "--paste-once", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("-f", "--foreground", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("-s", "--seat", help=argparse.SUPPRESS)
+    p.add_argument("text", nargs="*", help="text to copy (default: stdin)")
+    args = p.parse_args(argv)
+
+    if args.clear:
+        call(prog, "Clear", GLib.Variant("(b)", (args.primary,)))
+        return 0
+    data = " ".join(args.text).encode() if args.text else sys.stdin.buffer.read()
+    if args.trim_newline and data.endswith(b"\n"):
+        data = data[:-1]
+    if args.type and not MIME_RE.match(args.type):
+        p.error(f"invalid MIME type: {args.type!r}")
+    if len(data) > MAX_BYTES:
+        sys.exit(f"{prog}: refusing to copy {len(data)} bytes (limit {MAX_BYTES})")
+    # From GBytes: GLib.Variant("ay", data) packs byte by byte, far too slow for big copies
+    blob = GLib.Variant.new_from_bytes(GLib.VariantType("ay"), GLib.Bytes.new(data), True)
+    call(prog, "Copy", GLib.Variant.new_tuple(
+        blob, GLib.Variant("s", args.type), GLib.Variant("b", args.primary)))
+    return 0
+
+
+def main():
+    prog = os.path.basename(sys.argv[0])
+    if prog == "wl-copy":
+        return copy(prog, sys.argv[1:])
+    if sys.argv[1:2] == ["daemon"]:
+        return Daemon().run()
+    if sys.argv[1:2] == ["copy"]:
+        return copy(f"{prog} copy", sys.argv[2:])
+    print(__doc__.split("\nCLI:\n", 1)[1], file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

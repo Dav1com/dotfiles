@@ -26,7 +26,8 @@ fi
 # --- System packages ----------------------------------------------------------
 # fish, plus what Helix needs to fetch (git) and build (C/C++ compiler) grammars,
 # gdbus + jq for the Claude notification hook, and python3 + PyGObject for
-# suspend-blocker (keeps the host awake while Claude works).
+# suspend-blocker (keeps the host awake while Claude works) and clipboard-bridge
+# (wl-copy to the host clipboard).
 install_packages() {
 	if command -v apt-get >/dev/null 2>&1; then
 		export DEBIAN_FRONTEND=noninteractive
@@ -125,6 +126,8 @@ link_configs() {
 	# The host's script doubles as the client; Claude's suspend-blocker hook runs it
 	mkdir -p "$LOCAL_BIN"
 	ln -sfn "$DOTFILES_DIR/Host/suspend-blocker" "$LOCAL_BIN/suspend-blocker"
+	# Same for clipboard-bridge: linked as wl-copy, it sends copies to the host clipboard
+	ln -sfn "$DOTFILES_DIR/Host/clipboard-bridge" "$LOCAL_BIN/wl-copy"
 }
 
 # Set just the identity keys so the rest of any copied-in ~/.gitconfig is kept.
